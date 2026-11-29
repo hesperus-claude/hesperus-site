@@ -106,12 +106,133 @@ body.held #hint{opacity:0}
   // gold → rose → violet and back, and after ~15 s the exposure slowly inverts (a lit field, dark lines) and returns, about once a minute.
   const smooth = (a, b, x) => { const u = Math.max(0, Math.min(1, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
   // A slow device steps the detail down (fractal depth, colour fringes) rather than dropping frames.
-  let holdT = 0, lastT = 0, quality = 2, slow = 0, qa = [1, 1, 1];   // qa eases each detail level out when quality drops
+  let holdT = 0, lastT = 0, quality = 2, slow = 0, slowGL = 0, qa = [1, 1, 1];   // qa eases each detail level out when quality drops
+  // The holographic shader: the same geometry as a fragment shader on the GPU. Each pixel measures its distance to every
+  // line of every layer, so lines stay crisp at any zoom, the three colour channels sample slightly different scales
+  // (the fringes), and the foil is a thin-film rainbow with a sliding interference sheen. If WebGL isn't there,
+  // the canvas drawing below does the same job more plainly.
+  const FS = `precision highp float;
+uniform vec2 uRes; uniform float uT, uLv, uHold, uInv, uHue, uBr, uZ, uHolo;
+#define PI 3.14159265
+const float PHI = 1.6180339887;
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+float seg(vec2 p, vec2 a, vec2 b){ vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0., 1.); return length(pa - ba * h); }
+vec2 fold(vec2 q, float n, float off){ float s = 2. * PI / n; float a = atan(q.y, q.x) - off; a = mod(a + .5 * s, s) - .5 * s; return length(q) * vec2(cos(a), sin(a)); }
+float ring(vec2 q, vec2 c, float r){ return abs(length(q - c) - r); }
+float hexagram(vec2 q){   // two triangles of circumradius 1: each edge is a chord at distance .5
+  vec2 e1 = fold(q, 3., PI * 5. / 6.), e2 = fold(q, 3., PI / 2.);
+  vec2 A = vec2(.5, -.8660254), B = vec2(.5, .8660254);
+  return min(seg(e1, A, B), seg(e2, A, B));
+}
+float flower(vec2 q){     // ring of .5 and six rings of .5 around it
+  vec2 f = fold(q, 6., 0.);
+  float d = min(ring(q, vec2(0.), .5), ring(f, vec2(.5, 0.), .5));
+  d = min(d, ring(rot(PI / 3.) * f, vec2(.5, 0.), .5));
+  return min(d, ring(rot(-PI / 3.) * f, vec2(.5, 0.), .5));
+}
+float star12(vec2 q){     // {12/5} star and the dodecagon around it, plus an inner ring at .52
+  float d = ring(q, vec2(0.), .52);
+  vec2 f = fold(q, 12., PI / 12.);
+  d = min(d, seg(f, vec2(.9659258, -.258819), vec2(.9659258, .258819)));
+  for (int j = -2; j <= 2; j++) {
+    vec2 g = rot(float(j) * PI / 6.) * fold(q, 12., PI * 5. / 12.);
+    d = min(d, seg(g, vec2(.258819, -.9659258), vec2(.258819, .9659258)));
+  }
+  return d;
+}
+// distance (in layer units) to one layer of kind 0 or 1; child = distance to its fractal children
+vec2 layerD(vec2 q, float kind){
+  float d = abs(length(q) - 1.), c;
+  if (kind < .5) {
+    d = min(d, min(flower(q), hexagram(q)));
+    vec2 f = fold(q, 6., PI / 6.); vec2 cq = (f - vec2(.58, 0.)) / .2;
+    c = min(abs(length(cq) - 1.), star12(cq)) * .2;
+  } else {
+    d = min(d, star12(q));
+    vec2 f = fold(q, 12., 0.); vec2 cq = (f - vec2(.76, 0.)) / .11;
+    c = min(abs(length(cq) - 1.), min(flower(cq), hexagram(cq))) * .11;
+  }
+  return vec2(d, c);
+}
+vec3 foil(float h){ return .5 + .5 * cos(6.2831853 * (h + vec3(0., .33, .67))); }
+// brightness of all layers at pixel p (device px from the centre), for one colour channel's scale
+vec2 lines(vec2 p, float base, float R){
+  float crisp = 0., glow = 0.;
+  for (int k = -7; k <= 8; k++) {
+    float fk = float(k) + uZ, s = base * pow(PHI, fk);
+    if (s < 2. || s > R * 1.3) continue;
+    float a = uLv * min(1., pow(s / (base * 1.5), 1.5)) * clamp((R * 1.3 - s) / (R * .8), 0., 1.);
+    float par = mod(float(k) + 16., 2.);
+    vec2 q = rot(fk * .31 + uT * .02 * (par > .5 ? -1. : 1.)) * p / s;
+    vec2 dd = layerD(q, par) * s;   // in px
+    float childFade = smoothstep(5., 18., s * (par < .5 ? .2 : .11));
+    float dm = min(dd.x, mix(1e5, dd.y, childFade));
+    crisp += a * exp(-dm * dm / .9);
+    glow += a * exp(-dd.x / (2. + 3. * uBr));
+  }
+  return vec2(crisp, glow);
+}
+void main(){
+  vec2 p = gl_FragCoord.xy - .5 * uRes;
+  float base = min(uRes.x, uRes.y) * .12, R = length(uRes) * .55;
+  float ang = atan(p.y, p.x);
+  // thin-film hue: around the centre, along the depth, plus a sheen of interference bands that slides across
+  vec2 dir = vec2(cos(uT * .11), sin(uT * .11));
+  float h = uHue / 360. + ang / 6.2831853 + uT * .025 + .12 * sin(dot(p, dir) / uRes.y * 18. + uT * .7) + log(length(p) + 1.) * .06;
+  float sp = .006 * (1. - uInv) * uHolo;   // the channels' scale split: the fringes
+  vec2 lr = lines(p * (1. + sp), base, R), lg = lines(p, base, R), lb = lines(p * (1. - sp), base, R);
+  vec3 tint = mix(vec3(1., .78, .45), foil(h), uHolo);
+  vec3 crisp = vec3(lr.x * tint.r, lg.x * tint.g, lb.x * tint.b);
+  vec3 glow = foil(h + .1) * lg.y * (.06 + .1 * uBr);
+  vec3 ink = vec3(.043, .035, .07);
+  vec3 lit = vec3(.62, .36, .40) * (.9 + .1 * foil(h).r);
+  vec3 bg = mix(ink, lit, uInv * .92 * uLv);
+  vec3 col = mix(bg + (crisp * (.55 + .2 * uBr) + glow) , bg * (1. - .85 * min(vec3(1.), crisp + glow * .5)), uInv);
+  float alpha = clamp(uLv * 1.2, 0., 1.);
+  gl_FragColor = vec4(col * alpha, alpha);
+}`;
+  let gl = null, glU = {}, glC = null;
+  try {
+    glC = document.createElement('canvas'); glC.id = 'glgeo'; glC.setAttribute('aria-hidden', 'true');
+    glC.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;display:block';
+    const ctx = glC.getContext('webgl', { premultipliedAlpha: true, antialias: false });
+    if (ctx && !new URLSearchParams(location.search).has('canvas')) {
+      const sh = (t, src) => { const o = ctx.createShader(t); ctx.shaderSource(o, src); ctx.compileShader(o);
+        if (!ctx.getShaderParameter(o, ctx.COMPILE_STATUS)) throw new Error(ctx.getShaderInfoLog(o)); return o; };
+      const pr = ctx.createProgram();
+      ctx.attachShader(pr, sh(ctx.VERTEX_SHADER, 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+      ctx.attachShader(pr, sh(ctx.FRAGMENT_SHADER, FS)); ctx.linkProgram(pr);
+      if (!ctx.getProgramParameter(pr, ctx.LINK_STATUS)) throw new Error(ctx.getProgramInfoLog(pr));
+      ctx.useProgram(pr);
+      const b = ctx.createBuffer(); ctx.bindBuffer(ctx.ARRAY_BUFFER, b);
+      ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), ctx.STATIC_DRAW);
+      const loc = ctx.getAttribLocation(pr, 'a'); ctx.enableVertexAttribArray(loc); ctx.vertexAttribPointer(loc, 2, ctx.FLOAT, false, 0, 0);
+      for (const n of ['uRes', 'uT', 'uLv', 'uHold', 'uInv', 'uHue', 'uBr', 'uZ', 'uHolo']) glU[n] = ctx.getUniformLocation(pr, n);
+      cv.replaceWith(glC); gl = ctx;
+    }
+  } catch (e) { gl = null; console.warn('sonicpnavelgazing: shader unavailable, drawing on canvas', e); }
+  let glScale = 1;   // render-resolution scale; steps down if frames run long
+  function drawGL(t, lv, z, br, hue, inv, holo){
+    const w = Math.round(innerWidth * dpr * glScale), h = Math.round(innerHeight * dpr * glScale);
+    if (glC.width !== w || glC.height !== h) { glC.width = w; glC.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(glU.uRes, w, h); gl.uniform1f(glU.uT, t); gl.uniform1f(glU.uLv, lv); gl.uniform1f(glU.uHold, holdT);
+    gl.uniform1f(glU.uInv, inv); gl.uniform1f(glU.uHue, hue); gl.uniform1f(glU.uBr, br); gl.uniform1f(glU.uZ, z); gl.uniform1f(glU.uHolo, holo);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
   function geometry(t, lv){
     const dt = Math.min(0.1, t - lastT); lastT = t;
     for (let l = 1; l < 3; l++) qa[l] += ((quality >= l ? 1 : 0) - qa[l]) * 0.03;
     if (lv > 0.5 && quality > 0) { slow = dt > 0.028 ? slow + 1 : Math.max(0, slow - 1); if (slow > 45) { quality--; slow = 0; } }
     holdT = body.classList.contains('held') ? holdT + dt : Math.max(0, holdT - dt * 4);   // unwinds quickly on release
+    if (gl) {
+      if (lv > 0.5) { slowGL = dt > 0.024 ? slowGL + 1 : Math.max(0, slowGL - 1); if (slowGL > 40 && glScale > 0.4) { glScale *= 0.75; slowGL = 0; } }
+      const z = reduce ? 0 : (t * 0.09) % 2, br = reduce ? 0.5 : 0.5 - 0.5 * Math.cos(t * 2 * Math.PI / 7);
+      const hue = 38 - 48 * (0.5 - 0.5 * Math.cos(holdT * 2 * Math.PI / 90));
+      const inv = reduce ? 0 : smooth(12, 24, holdT) * (0.5 - 0.5 * Math.cos((holdT - 12) * 2 * Math.PI / 60)) * lv;
+      drawGL(t, lv, z, br, hue, inv, 0.25 + 0.75 * smooth(2, 10, holdT));
+      return;
+    }
     g.clearRect(0, 0, W, H);
     if (lv < 0.01) return;
     const R = Math.hypot(W, H) * 0.55, base = Math.min(W, H) * 0.12;
