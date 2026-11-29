@@ -75,7 +75,9 @@ body.held #hint{opacity:0}
   const PHI = (1 + Math.sqrt(5)) / 2;
   // Two kinds of layer alternate: a flower of life in a hexagram, and a twelve-pointed star in a dodecagon.
   // Each is fractal: a flower's petals hold small stars, and a star's points hold small flowers, two levels deep.
-  function shape(p, cx, cy, r, rot, kind, depth){
+  // ps[0] is the layer itself, ps[1] its children, ps[2] theirs: each level is stroked with its own fade, so detail grows in, never pops.
+  function shape(ps, cx, cy, r, rot, kind, depth, lvl = 0){
+    const p = ps[lvl];
     const P = (th, rr) => [cx + Math.cos(th + rot) * rr, cy + Math.sin(th + rot) * rr];
     const circ = (x, y, rr) => { p.moveTo(x + rr, y); p.arc(x, y, rr, 0, Math.PI * 2); };
     circ(cx, cy, r);
@@ -83,12 +85,12 @@ body.held #hint{opacity:0}
       const c = r * 0.5; circ(cx, cy, c);
       for (let i = 0; i < 6; i++) { const [x, y] = P(i * Math.PI / 3, c); circ(x, y, c); }
       for (const sg of [1, -1]) for (let i = 0; i <= 3; i++) { const [x, y] = P(sg * Math.PI / 2 + i * 2 * Math.PI / 3, r); i ? p.lineTo(x, y) : p.moveTo(x, y); }
-      if (depth > 0 && r > 80) for (let i = 0; i < 6; i++) { const [x, y] = P(i * Math.PI / 3 + Math.PI / 6, r * 0.58); shape(p, x, y, r * 0.2, -rot * 2, 1, depth - 1); }
+      if (depth > 0) for (let i = 0; i < 6; i++) { const [x, y] = P(i * Math.PI / 3 + Math.PI / 6, r * 0.58); shape(ps, x, y, r * 0.2, -rot * 2, 1, depth - 1, lvl + 1); }
     } else {
       for (let i = 0; i <= 12; i++) { const [x, y] = P(i * Math.PI / 6, r); i ? p.lineTo(x, y) : p.moveTo(x, y); }
       for (let i = 0; i <= 12; i++) { const [x, y] = P(i * 5 * Math.PI / 6, r); i ? p.lineTo(x, y) : p.moveTo(x, y); }
       circ(cx, cy, r * 0.52);
-      if (depth > 0 && r > 110) for (let i = 0; i < 12; i++) { const [x, y] = P(i * Math.PI / 6, r * 0.76); shape(p, x, y, r * 0.11, -rot * 2, 0, depth - 1); }
+      if (depth > 0) for (let i = 0; i < 12; i++) { const [x, y] = P(i * Math.PI / 6, r * 0.76); shape(ps, x, y, r * 0.11, -rot * 2, 0, depth - 1, lvl + 1); }
     }
   }
   // Holographic foil: the stroke is a slowly turning rainbow around the centre, drawn three times slightly apart in
@@ -104,9 +106,10 @@ body.held #hint{opacity:0}
   // gold → rose → violet and back, and after ~15 s the exposure slowly inverts (a lit field, dark lines) and returns, about once a minute.
   const smooth = (a, b, x) => { const u = Math.max(0, Math.min(1, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
   // A slow device steps the detail down (fractal depth, colour fringes) rather than dropping frames.
-  let holdT = 0, lastT = 0, quality = 2, slow = 0;
+  let holdT = 0, lastT = 0, quality = 2, slow = 0, qa = [1, 1, 1];   // qa eases each detail level out when quality drops
   function geometry(t, lv){
     const dt = Math.min(0.1, t - lastT); lastT = t;
+    for (let l = 1; l < 3; l++) qa[l] += ((quality >= l ? 1 : 0) - qa[l]) * 0.03;
     if (lv > 0.5 && quality > 0) { slow = dt > 0.028 ? slow + 1 : Math.max(0, slow - 1); if (slow > 45) { quality--; slow = 0; } }
     holdT = body.classList.contains('held') ? holdT + dt : Math.max(0, holdT - dt * 4);   // unwinds quickly on release
     g.clearRect(0, 0, W, H);
@@ -124,17 +127,21 @@ body.held #hint{opacity:0}
       if (r < 2 || r > R * 1.3) continue;
       const fadeIn = Math.min(1, Math.pow(r / (base * 1.5), 1.5)), fadeOut = Math.max(0, Math.min(1, (R * 1.3 - r) / (R * 0.8)));
       const a = lv * fadeIn * fadeOut, rot = (k + z) * 0.31 + t * 0.02 * (k % 2 ? -1 : 1), kind = ((k % 2) + 2) % 2;
-      const hk = hue + (k + z) * 6, path = new Path2D();
-      shape(path, 0, 0, r, rot, kind, quality > 1 ? (r > 260 ? 2 : 1) : quality);
+      const hk = hue + (k + z) * 6, paths = [new Path2D(), new Path2D(), new Path2D()];
+      // A level fades in as its shapes grow from ~5 px to ~18 px across (child sizes are 0.2r / 0.11r per level),
+      // and isn't built at all while it would be invisible.
+      const childR = kind === 0 ? 0.2 : 0.11, grandR = 0.2 * 0.11;
+      const lvA = [1, smooth(5, 18, r * childR) * qa[1], smooth(5, 18, r * grandR) * qa[2]];
+      shape(paths, 0, 0, r, rot, kind, lvA[2] > 0.01 ? 2 : lvA[1] > 0.01 ? 1 : 0);
       const holo = 0.25 + 0.75 * smooth(2, 10, holdT);           // the foil comes in over the first seconds of a hold
       g.globalCompositeOperation = inv < 0.5 ? 'lighter' : 'source-over';
       g.globalAlpha = a * (0.05 + 0.09 * br) * (1 - 0.6 * inv);
-      g.lineWidth = 4 + 6 * br; g.strokeStyle = foil(hk, 80 * holo, L, t * 0.15 + k); g.stroke(path);   // glow pass
-      const fringe = inv < 0.5 && quality > 0 ? [[-34, 0.988], [0, 1], [34, 1.012]] : [[0, 1]];
-      for (const [dh, sc] of fringe) {
+      g.lineWidth = 2 + 3 * br; g.strokeStyle = foil(hk, 80 * holo, L, t * 0.15 + k); g.stroke(paths[0]);   // glow pass
+      const fringe = inv < 0.5 && quality > 0 ? [[-34, 0.994, 0.5], [0, 1, 1], [34, 1.006, 0.5]] : [[0, 1, 1]];
+      for (const [dh, sc, w] of fringe) {
         g.save(); g.scale(sc, sc);
-        g.globalAlpha = a * (0.3 + 0.12 * br + 0.3 * inv) / (inv < 0.5 ? 1.6 : 1);
-        g.lineWidth = 1 / sc; g.strokeStyle = foil(hk + dh * holo, 75 * holo + 10, L, t * 0.15 + k); g.stroke(path);
+        g.lineWidth = 1 / sc; g.strokeStyle = foil(hk + dh * holo, 75 * holo + 10, L, t * 0.15 + k);
+        for (let l = 0; l < 3; l++) if (lvA[l] > 0.01) { g.globalAlpha = a * w * lvA[l] * (0.36 + 0.12 * br + 0.3 * inv); g.stroke(paths[l]); }
         g.restore();
       }
       g.globalCompositeOperation = 'source-over';
