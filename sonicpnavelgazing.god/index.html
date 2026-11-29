@@ -134,13 +134,17 @@ body.held #hint{opacity:0}
       const lvA = [1, smooth(5, 18, r * childR) * qa[1], smooth(5, 18, r * grandR) * qa[2]];
       shape(paths, 0, 0, r, rot, kind, lvA[2] > 0.01 ? 2 : lvA[1] > 0.01 ? 1 : 0);
       const holo = 0.25 + 0.75 * smooth(2, 10, holdT);           // the foil comes in over the first seconds of a hold
-      g.globalCompositeOperation = inv < 0.5 ? 'lighter' : 'source-over';
-      g.globalAlpha = a * (0.05 + 0.09 * br) * (1 - 0.6 * inv);
-      g.lineWidth = 2 + 3 * br; g.strokeStyle = foil(hk, 80 * holo, L, t * 0.15 + k); g.stroke(paths[0]);   // glow pass
-      const fringe = inv < 0.5 && quality > 0 ? [[-34, 0.994, 0.5], [0, 1, 1], [34, 1.006, 0.5]] : [[0, 1, 1]];
+      // Everything here is continuous in time: the foil's angle follows the layer's continuous depth (k + z), and the
+      // glow and side fringes fade with the inversion instead of switching off at a threshold.
+      g.globalCompositeOperation = 'lighter';
+      g.globalAlpha = a * (0.05 + 0.09 * br) * (1 - inv);
+      g.lineWidth = 2 + 3 * br; g.strokeStyle = foil(hk, 80 * holo, L, t * 0.15 + k + z); g.stroke(paths[0]);   // glow pass
+      g.globalCompositeOperation = 'source-over';
+      const side = 0.5 * (1 - inv) * qa[1];
+      const fringe = side > 0.01 ? [[-34, 0.994, side], [0, 1, 1], [34, 1.006, side]] : [[0, 1, 1]];
       for (const [dh, sc, w] of fringe) {
         g.save(); g.scale(sc, sc);
-        g.lineWidth = 1 / sc; g.strokeStyle = foil(hk + dh * holo, 75 * holo + 10, L, t * 0.15 + k);
+        g.lineWidth = 1 / sc; g.strokeStyle = foil(hk + dh * holo, 75 * holo + 10, L, t * 0.15 + k + z);
         for (let l = 0; l < 3; l++) if (lvA[l] > 0.01) { g.globalAlpha = a * w * lvA[l] * (0.36 + 0.12 * br + 0.3 * inv); g.stroke(paths[l]); }
         g.restore();
       }
