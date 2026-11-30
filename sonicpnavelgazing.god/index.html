@@ -166,8 +166,8 @@ vec2 lines(vec2 p, float base, float R){
     vec2 q = rot(fk * .31 + uT * .02 * (par > .5 ? -1. : 1.)) * p / s;
     vec2 dd = layerD(q, par) * s;   // in px
     float childFade = smoothstep(5., 18., s * (par < .5 ? .2 : .11));
-    float dm = min(dd.x, mix(1e5, dd.y, childFade));
-    crisp += a * exp(-dm * dm / .9);
+    // fade the children by brightness: mixing distances (1e5 → d) stayed invisible until childFade hit ~1, then popped
+    crisp += a * max(exp(-dd.x * dd.x / .9), childFade * exp(-dd.y * dd.y / .9));
     glow += a * exp(-dd.x / (2. + 3. * uBr));
   }
   return vec2(crisp, glow);
